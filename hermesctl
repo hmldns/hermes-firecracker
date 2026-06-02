@@ -1,0 +1,795 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["click>=8.1", "rich>=13", "tomli-w>=1.0"]
+# ///
+"""
+hermesctl — manage Hermes Firecracker microVMs.
+
+Repo:    ~/devel/hermes-firecracker/   (this file is shipped from here)
+Base:    ~/devel/hermes-firecracker/build/output/{rootfs.ext4,vmlinux,VERSION}
+State:   ~/.local/state/hermes-firecracker/<vm-name>/{state.ext4,skills.ext4,vmconfig.json,console.log,pid,api.sock}
+Project: <repo>/hermes-vm.toml (manifest), <repo>/agent-config/, <repo>/.env
+
+v1 is a thin wrapper around the proven shell scripts in this repo; the
+implementation grows into Python as features land (overlayfs init, vsock exec,
+multi-VM IP allocator). v1 supports ONE running VM at a time with the
+hard-coded 172.16.0.0/30 subnet — multi-VM IP allocation lands when the second
+VM does.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import click
+import tomllib
+from rich.console import Console
+from rich.table import Table
+
+# ---- paths ----
+
+REPO = Path(__file__).resolve().parent
+BUILD_OUT = REPO / "build" / "output"
+STATE_ROOT = Path.home() / ".local" / "state" / "hermes-firecracker"
+
+DEFAULT_HOST_CIDR = "172.16.0.1/30"
+DEFAULT_GUEST_IP = "172.16.0.2"
+DEFAULT_HOST_IP = "172.16.0.1"
+DEFAULT_VCPUS = 2
+DEFAULT_MEM_MIB = 1024
+DEFAULT_STATE_SIZE = "1G"
+DEFAULT_SKILLS_SIZE = "128M"
+
+console = Console()
+
+
+# ---- helpers ----
+
+
+def die(msg: str, code: int = 1) -> None:
+    console.print(f"[bold red]error:[/] {msg}")
+    sys.exit(code)
+
+
+def say(msg: str) -> None:
+    console.print(f"[dim]·[/] {msg}")
+
+
+def ok(msg: str) -> None:
+    console.print(f"[bold green]ok:[/] {msg}")
+
+
+def warn(msg: str) -> None:
+    console.print(f"[bold yellow]warn:[/] {msg}")
+
+
+def detect_wan() -> str:
+    out = subprocess.run(
+        ["ip", "-o", "route", "show", "default"], capture_output=True, text=True
+    ).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            return parts[parts.index("dev") + 1]
+    die("no default route — host network not configured")
+    return ""  # unreachable
+
+
+def find_repo_manifest(start: Path | None = None) -> Path | None:
+    """Walk up from start looking for hermes-vm.toml."""
+    cur = (start or Path.cwd()).resolve()
+    for p in [cur, *cur.parents]:
+        manifest = p / "hermes-vm.toml"
+        if manifest.exists():
+            return manifest
+    return None
+
+
+@dataclass
+class Manifest:
+    name: str
+    vcpus: int
+    mem_mib: int
+    agent_config_path: str
+    env_path: str
+    required_base: str | None
+    repo_root: Path
+
+    @classmethod
+    def load(cls, path: Path) -> "Manifest":
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+        return cls(
+            name=data["name"],
+            vcpus=int(data.get("vcpus", DEFAULT_VCPUS)),
+            mem_mib=int(data.get("mem_mib", DEFAULT_MEM_MIB)),
+            agent_config_path=data.get("agent_config_path", "agent-config/"),
+            env_path=data.get("env_path", ".env"),
+            required_base=data.get("required_base"),
+            repo_root=path.parent,
+        )
+
+
+def state_dir(name: str) -> Path:
+    return STATE_ROOT / name
+
+
+TMUX_SESSION = "hermes"  # single shared session; one window per VM
+
+
+def find_firecracker_pid(name: str) -> int | None:
+    """Find the firecracker PID for this VM by matching its api-sock path."""
+    api_sock = state_dir(name) / "api.sock"
+    try:
+        out = subprocess.run(
+            ["pgrep", "-f", f"firecracker --api-sock {api_sock}"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        for line in out.splitlines():
+            try:
+                pid = int(line)
+                # Verify it's actually firecracker, not the shell pipeline
+                cmdline = Path(f"/proc/{pid}/comm").read_text().strip()
+                if cmdline == "firecracker":
+                    return pid
+            except (ValueError, FileNotFoundError):
+                continue
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def is_running(name: str) -> bool:
+    """Live detection: prefer api.sock + matching firecracker process. pidfile is best-effort cache."""
+    api_sock = state_dir(name) / "api.sock"
+    if not api_sock.exists():
+        return False
+    pid = find_firecracker_pid(name)
+    if pid is not None:
+        # Refresh the pidfile cache
+        try:
+            (state_dir(name) / "pid").write_text(str(pid))
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def list_vms() -> list[str]:
+    if not STATE_ROOT.exists():
+        return []
+    return sorted(p.name for p in STATE_ROOT.iterdir() if p.is_dir())
+
+
+def tap_name(name: str) -> str:
+    return "tap-h-" + hashlib.sha1(name.encode()).hexdigest()[:9]
+
+
+def tmux_session_exists() -> bool:
+    return subprocess.run(["tmux", "has-session", "-t", TMUX_SESSION], capture_output=True).returncode == 0
+
+
+def tmux_window_exists(name: str) -> bool:
+    if not tmux_session_exists():
+        return False
+    out = subprocess.run(
+        ["tmux", "list-windows", "-t", TMUX_SESSION, "-F", "#{window_name}"],
+        capture_output=True, text=True,
+    ).stdout
+    return name in out.splitlines()
+
+
+# ---- image builders ----
+
+
+def build_skills_image(repo: Path, agent_config_path: str, out: Path, size: str) -> None:
+    """Build per-project skills.ext4 from <repo>/<agent_config_path>/."""
+    src = repo / agent_config_path
+    if not src.exists():
+        src.mkdir(parents=True)
+        (src / ".gitkeep").write_text("")
+        say(f"created empty agent-config at {src}")
+    say(f"building {out} from {src}")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        shutil.copytree(src, tmp_p / "root", dirs_exist_ok=True)
+        new = out.with_suffix(out.suffix + ".new")
+        subprocess.run(["truncate", "-s", size, str(new)], check=True)
+        subprocess.run(
+            ["mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-d", str(tmp_p / "root"), str(new)],
+            check=True,
+            capture_output=True,
+        )
+        new.replace(out)
+    ok(f"skills.ext4: {out} ({human_size(out.stat().st_size)})")
+
+
+def ensure_state_image(
+    out: Path,
+    size: str,
+    env_src: Path | None,
+    authorized_keys: str | None,
+) -> None:
+    if out.exists():
+        say(f"reusing existing state.ext4 ({human_size(out.stat().st_size)})")
+        if env_src and env_src.exists():
+            inject_file_into_state(out, ".env", env_src.read_bytes(), mode=0o600)
+        if authorized_keys is not None:
+            inject_file_into_state(out, "authorized_keys", authorized_keys.encode(), mode=0o600)
+        return
+    say(f"creating {out} ({size})")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        (tmp_p / "root").mkdir()
+        if env_src and env_src.exists():
+            shutil.copyfile(env_src, tmp_p / "root" / ".env")
+            os.chmod(tmp_p / "root" / ".env", 0o600)
+        if authorized_keys is not None:
+            (tmp_p / "root" / "authorized_keys").write_text(authorized_keys)
+            os.chmod(tmp_p / "root" / "authorized_keys", 0o600)
+        subprocess.run(["truncate", "-s", size, str(out)], check=True)
+        subprocess.run(
+            ["mkfs.ext4", "-q", "-F", "-d", str(tmp_p / "root"), str(out)],
+            check=True,
+            capture_output=True,
+        )
+    ok(f"state.ext4: {out}")
+
+
+def inject_file_into_state(state_img: Path, name: str, content: bytes, mode: int = 0o600) -> None:
+    """Write a file into an existing ext4 image via debugfs (no mount, no sudo)."""
+    say(f"updating /{name} inside {state_img.name}")
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(content)
+        tf_path = tf.name
+    try:
+        script = f"rm /{name}\nwrite {tf_path} {name}\nset_inode_field {name} mode {mode:#o}\nclose\nquit\n"
+        subprocess.run(
+            ["debugfs", "-w", str(state_img)],
+            input=script,
+            text=True,
+            check=False,
+            capture_output=True,
+        )
+    finally:
+        os.unlink(tf_path)
+
+
+def synthesize_authorized_keys() -> str:
+    """Collect all host ~/.ssh/*.pub keys, dedupe, return as authorized_keys text."""
+    ssh_dir = Path.home() / ".ssh"
+    if not ssh_dir.exists():
+        warn("no ~/.ssh — sshd in guest will have no authorized keys")
+        return ""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for pub in sorted(ssh_dir.glob("*.pub")):
+        for raw in pub.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 2)
+            if len(parts) < 2:
+                continue
+            keyid = parts[1]  # the actual base64 blob — dedupe by this
+            if keyid in seen:
+                continue
+            seen.add(keyid)
+            lines.append(line)
+    if not lines:
+        warn("no public keys found in ~/.ssh/*.pub")
+    else:
+        say(f"synthesized {len(lines)} authorized key(s) from ~/.ssh/*.pub")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def human_size(n: int) -> str:
+    for u in ("B", "K", "M", "G"):
+        if n < 1024:
+            return f"{n:.0f}{u}"
+        n //= 1024
+    return f"{n}T"
+
+
+# ---- firecracker config ----
+
+
+def make_vmconfig(
+    name: str,
+    rootfs: Path,
+    skills: Path,
+    state_img: Path,
+    vmlinux: Path,
+    vcpus: int,
+    mem_mib: int,
+    mode: str,
+    ssh: bool = False,
+) -> dict:
+    boot_args = (
+        f"console=ttyS0 reboot=k panic=1 pci=off init=/sbin/hermes-init "
+        f"hermes.mode={mode} hermes.vm={name} "
+        f"hermes.guest_ip={DEFAULT_GUEST_IP}/30 hermes.host_ip={DEFAULT_HOST_IP}"
+        + (" hermes.ssh=1" if ssh else "")
+    )
+    mac = f"AA:FC:{'-'.join([hashlib.sha1(name.encode()).hexdigest()[i:i+2] for i in (0,2,4,6)]).replace('-', ':')}"
+    tap_name = "tap-h-" + hashlib.sha1(name.encode()).hexdigest()[:9]
+    return {
+        "boot-source": {
+            "kernel_image_path": str(vmlinux),
+            "boot_args": boot_args,
+        },
+        "drives": [
+            {
+                "drive_id": "rootfs",
+                "path_on_host": str(rootfs),
+                "is_root_device": True,
+                "is_read_only": True,
+            },
+            {
+                "drive_id": "skills",
+                "path_on_host": str(skills),
+                "is_root_device": False,
+                "is_read_only": True,
+            },
+            {
+                "drive_id": "state",
+                "path_on_host": str(state_img),
+                "is_root_device": False,
+                "is_read_only": False,
+            },
+        ],
+        "network-interfaces": [
+            {
+                "iface_id": "eth0",
+                "guest_mac": mac,
+                "host_dev_name": tap_name,
+            }
+        ],
+        "vsock": {
+            "guest_cid": 3,
+            "uds_path": str(state_dir(name) / "vsock.sock"),
+        },
+        "machine-config": {
+            "vcpu_count": vcpus,
+            "mem_size_mib": mem_mib,
+        },
+    }
+
+
+# ---- commands ----
+
+
+@click.group()
+def cli() -> None:
+    """Manage Hermes Firecracker microVMs."""
+
+
+@cli.command()
+def doctor() -> None:
+    """Verify host has everything needed."""
+    checks = [
+        ("firecracker", lambda: subprocess.run(["firecracker", "--version"], capture_output=True, text=True).stdout.split()[1]),
+        ("docker", lambda: subprocess.run(["docker", "--version"], capture_output=True, text=True).stdout.strip()),
+        ("nft", lambda: subprocess.run(["nft", "--version"], capture_output=True, text=True).stdout.strip()),
+        ("tmux", lambda: subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout.strip()),
+        ("mkfs.ext4", lambda: subprocess.run(["mkfs.ext4", "-V"], capture_output=True, text=True).stderr.splitlines()[0]),
+    ]
+    for name, probe in checks:
+        if shutil.which(name):
+            try:
+                ok(f"{name}: {probe()}")
+            except Exception as e:
+                warn(f"{name}: present but probe failed ({e})")
+        else:
+            die(f"{name}: missing")
+    if Path("/dev/kvm").exists() and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        ok("/dev/kvm: rw")
+    else:
+        die("/dev/kvm: missing or not rw")
+    kver = subprocess.run(["uname", "-r"], capture_output=True, text=True).stdout.strip()
+    if not Path(f"/lib/modules/{kver}").exists():
+        die(f"kernel modules for {kver} missing — see restore-running-kernel-modules.sh in old project dir")
+    ok(f"kernel modules: /lib/modules/{kver} present")
+    if BUILD_OUT.joinpath("rootfs.ext4").exists():
+        ver = (BUILD_OUT / "VERSION").read_text().strip()
+        ok(f"base built: {ver}")
+    else:
+        warn("base not built — run: hermesctl base build")
+
+
+@cli.group()
+def base() -> None:
+    """Universal base image."""
+
+
+@base.command("build")
+def base_build() -> None:
+    """Build the universal base rootfs."""
+    subprocess.run(["bash", str(REPO / "base" / "build.sh")], check=True)
+
+
+@base.command("info")
+def base_info() -> None:
+    """Show current base manifest."""
+    if not (BUILD_OUT / "MANIFEST.txt").exists():
+        die("base not built — run: hermesctl base build")
+    console.print((BUILD_OUT / "MANIFEST.txt").read_text())
+
+
+@cli.command()
+@click.option("--name", "-n", help="VM name (default: from hermes-vm.toml [name])")
+def init(name: str | None) -> None:
+    """Register a VM in the project repo cwd (looks for hermes-vm.toml upward)."""
+    manifest_path = find_repo_manifest()
+    if not manifest_path:
+        die("no hermes-vm.toml in cwd or ancestors")
+    assert manifest_path is not None
+    m = Manifest.load(manifest_path)
+    vm_name = name or m.name
+    if not vm_name:
+        die("VM name required (manifest [name] or --name)")
+    sd = state_dir(vm_name)
+    sd.mkdir(parents=True, exist_ok=True)
+    say(f"state dir: {sd}")
+    # Build skills.ext4 from agent-config/
+    build_skills_image(m.repo_root, m.agent_config_path, sd / "skills.ext4", DEFAULT_SKILLS_SIZE)
+    # Create state.ext4 with .env + authorized_keys synthesized from host
+    env_src = m.repo_root / m.env_path
+    auth_keys = synthesize_authorized_keys()
+    ensure_state_image(
+        sd / "state.ext4",
+        DEFAULT_STATE_SIZE,
+        env_src if env_src.exists() else None,
+        auth_keys,
+    )
+    # Record where the project repo is
+    (sd / "project").write_text(str(m.repo_root))
+    ok(f"registered {vm_name} (project at {m.repo_root})")
+
+
+@cli.command()
+@click.argument("name", required=False)
+@click.option("--mode", type=click.Choice(["prod", "shell"]), default="prod")
+@click.option("--ssh", is_flag=True, help="Start sshd in guest (key-only, opt-in)")
+def up(name: str | None, mode: str, ssh: bool) -> None:
+    """Boot a VM as a window in the shared 'hermes' tmux session."""
+    name = name or _resolve_name_from_cwd()
+    if is_running(name):
+        warn(f"{name} already running — use `hermesctl restart {name}`")
+        return
+    sd = state_dir(name)
+    if not (sd / "state.ext4").exists():
+        die(f"{name} not initialized — cd to project repo and run: hermesctl init")
+    rootfs = BUILD_OUT / "rootfs.ext4"
+    vmlinux = BUILD_OUT / "vmlinux"
+    if not rootfs.exists() or not vmlinux.exists():
+        die("base not built — run: hermesctl base build")
+
+    # Look up manifest for vcpus/mem
+    proj_path = Path((sd / "project").read_text().strip())
+    m = Manifest.load(proj_path / "hermes-vm.toml")
+
+    cfg = make_vmconfig(name, rootfs, sd / "skills.ext4", sd / "state.ext4", vmlinux, m.vcpus, m.mem_mib, mode, ssh=ssh)
+    cfg_path = sd / "vmconfig.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2))
+
+    # Ensure host networking (sudo wrapper)
+    wan = detect_wan()
+    say(f"bringing up network (sudo): tap=tap-h-{hashlib.sha1(name.encode()).hexdigest()[:9]}")
+    subprocess.run(
+        ["sudo", "bash", str(REPO / "net" / "up.sh"), name, DEFAULT_HOST_CIDR, wan],
+        check=True,
+    )
+
+    # Launch in tmux: single shared session 'hermes', window per VM.
+    # Window auto-closes when firecracker exits (remain-on-exit off, tmux default).
+    api_sock = sd / "api.sock"
+    api_sock.unlink(missing_ok=True)
+    (sd / "vsock.sock").unlink(missing_ok=True)  # stale from prior crash → AddrInUse
+    fc_cmd = f"firecracker --api-sock {api_sock} --config-file {cfg_path} 2>&1 | tee {sd}/console.log"
+
+    # Kill any stale window for this VM first (defensive — should be auto-closed)
+    if tmux_window_exists(name):
+        subprocess.run(["tmux", "kill-window", "-t", f"{TMUX_SESSION}:{name}"], check=False)
+
+    if not tmux_session_exists():
+        subprocess.run(
+            ["tmux", "new-session", "-d", "-s", TMUX_SESSION, "-n", name, fc_cmd],
+            check=True,
+        )
+    else:
+        subprocess.run(
+            ["tmux", "new-window", "-t", TMUX_SESSION, "-n", name, fc_cmd],
+            check=True,
+        )
+
+    # Wait briefly for firecracker to spawn, then record pid (cache, not source of truth)
+    found = False
+    for _ in range(20):
+        time.sleep(0.15)
+        if find_firecracker_pid(name) is not None:
+            found = True
+            break
+
+    if not found:
+        # firecracker exited early — surface the last few console log lines
+        log_path = sd / "console.log"
+        tail = log_path.read_text().splitlines()[-15:] if log_path.exists() else []
+        die(
+            f"firecracker did not start within 3s. last console output:\n  "
+            + "\n  ".join(tail)
+            + f"\n\nfull log: {log_path}"
+        )
+
+    ok(f"{name} up — tmux session '{TMUX_SESSION}', window '{name}' (mode={mode}{', sshd on' if ssh else ''})")
+    say(f"attach: hermesctl attach {name}     ssh: hermesctl ssh {name}     log: hermesctl logs -f {name}")
+
+
+@cli.command()
+@click.argument("name", required=False)
+def down(name: str | None) -> None:
+    """Shut down a VM cleanly (SIGTERM, then SIGKILL fallback). Window auto-closes."""
+    name = name or _resolve_name_from_cwd()
+    sd = state_dir(name)
+    pid = find_firecracker_pid(name)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                time.sleep(0.25)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+            else:
+                os.kill(pid, signal.SIGKILL)
+            say(f"firecracker pid={pid} terminated")
+        except (ProcessLookupError, PermissionError):
+            pass
+    (sd / "pid").unlink(missing_ok=True)
+    (sd / "api.sock").unlink(missing_ok=True)
+    (sd / "vsock.sock").unlink(missing_ok=True)
+    # Drop the tmux window if it didn't auto-close (defensive)
+    if tmux_window_exists(name):
+        subprocess.run(["tmux", "kill-window", "-t", f"{TMUX_SESSION}:{name}"], check=False)
+    # Tear down host network
+    subprocess.run(["sudo", "bash", str(REPO / "net" / "down.sh"), name], check=False)
+    ok(f"{name} down")
+
+
+@cli.command()
+@click.argument("name", required=False)
+@click.option("--mode", type=click.Choice(["prod", "shell"]), default="prod")
+@click.option("--ssh", is_flag=True, help="Start sshd in guest (key-only, opt-in)")
+@click.pass_context
+def restart(ctx: click.Context, name: str | None, mode: str, ssh: bool) -> None:
+    """Stop and restart a VM."""
+    name = name or _resolve_name_from_cwd()
+    ctx.invoke(down, name=name)
+    time.sleep(0.5)
+    ctx.invoke(up, name=name, mode=mode, ssh=ssh)
+
+
+@cli.command()
+@click.argument("name", required=False)
+@click.argument("ssh_args", nargs=-1, type=click.UNPROCESSED)
+def ssh(name: str | None, ssh_args: tuple[str, ...]) -> None:
+    """SSH into a running VM (requires it to have been booted with --ssh).
+
+    Extra args after the name are passed through to ssh, so:
+        hermesctl ssh ctlst-inv -t 'journalctl -u sshd'
+    """
+    name = name or _resolve_name_from_cwd()
+    if not is_running(name):
+        die(f"{name} is not running — start with: hermesctl up {name} --ssh")
+    sd = state_dir(name)
+    known_hosts = sd / "known_hosts"
+    cmd = [
+        "ssh",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "LogLevel=ERROR",
+        f"root@{DEFAULT_GUEST_IP}",
+        *ssh_args,
+    ]
+    os.execvp("ssh", cmd)
+
+
+@cli.command(name="keys-refresh")
+@click.argument("name", required=False)
+def keys_refresh(name: str | None) -> None:
+    """Re-synthesize authorized_keys from host ~/.ssh/*.pub into the VM's state.ext4."""
+    name = name or _resolve_name_from_cwd()
+    sd = state_dir(name)
+    state_img = sd / "state.ext4"
+    if not state_img.exists():
+        die(f"{name} not initialized")
+    auth_keys = synthesize_authorized_keys()
+    inject_file_into_state(state_img, "authorized_keys", auth_keys.encode(), mode=0o600)
+    if is_running(name):
+        warn("VM running — restart it for new keys to take effect: hermesctl restart " + name)
+    ok(f"authorized_keys updated in {state_img}")
+
+
+@cli.command()
+@click.argument("name", required=False)
+def refine(name: str | None) -> None:
+    """Rebuild skills.ext4 from repo's agent-config/ and restart the VM."""
+    name = name or _resolve_name_from_cwd()
+    sd = state_dir(name)
+    proj_path = Path((sd / "project").read_text().strip())
+    m = Manifest.load(proj_path / "hermes-vm.toml")
+    build_skills_image(m.repo_root, m.agent_config_path, sd / "skills.ext4", DEFAULT_SKILLS_SIZE)
+    if is_running(name):
+        say("VM running — restarting to pick up new skills")
+        click.get_current_context().invoke(restart, name=name)
+    else:
+        say("VM not running — start with: hermesctl up")
+
+
+@cli.command()
+@click.argument("name", required=False)
+def shell(name: str | None) -> None:
+    """Boot VM in debug mode (drops to bash in guest console). Replaces any running VM."""
+    name = name or _resolve_name_from_cwd()
+    if is_running(name):
+        say(f"{name} is running — stopping first")
+        click.get_current_context().invoke(down, name=name)
+        time.sleep(0.5)
+    click.get_current_context().invoke(up, name=name, mode="shell")
+
+
+@cli.command()
+@click.argument("name", required=False)
+def attach(name: str | None) -> None:
+    """Attach to the VM's tmux window (session 'hermes', selects window by name)."""
+    name = name or _resolve_name_from_cwd()
+    if not tmux_window_exists(name):
+        die(f"no tmux window '{name}' in session '{TMUX_SESSION}' — is the VM running? hermesctl ls")
+    # Switch window inside tmux if already attached, else attach + select
+    if os.environ.get("TMUX"):
+        subprocess.run(["tmux", "select-window", "-t", f"{TMUX_SESSION}:{name}"], check=False)
+    else:
+        os.execvp("tmux", ["tmux", "attach-session", "-t", TMUX_SESSION, ";", "select-window", "-t", name])
+
+
+@cli.command()
+@click.argument("name", required=False)
+@click.option("-f", "--follow", is_flag=True, help="Follow output (tail -f)")
+def logs(name: str | None, follow: bool) -> None:
+    """Show console log."""
+    name = name or _resolve_name_from_cwd()
+    log_path = state_dir(name) / "console.log"
+    if not log_path.exists():
+        die(f"no log at {log_path}")
+    cmd = ["tail", "-f", str(log_path)] if follow else ["cat", str(log_path)]
+    os.execvp(cmd[0], cmd)
+
+
+@cli.command(name="ls")
+def list_cmd() -> None:
+    """List registered VMs."""
+    vms = list_vms()
+    if not vms:
+        say("no VMs registered — cd to a project repo and run: hermesctl init")
+        return
+    t = Table(title=None)
+    t.add_column("name")
+    t.add_column("state")
+    t.add_column("project")
+    t.add_column("skills")
+    t.add_column("state.ext4")
+    for v in vms:
+        sd = state_dir(v)
+        running = "[green]running[/]" if is_running(v) else "stopped"
+        proj = (sd / "project").read_text().strip() if (sd / "project").exists() else "?"
+        sz = lambda p: human_size(p.stat().st_size) if p.exists() else "-"
+        t.add_row(v, running, proj, sz(sd / "skills.ext4"), sz(sd / "state.ext4"))
+    console.print(t)
+
+
+@cli.command()
+@click.argument("name", required=False)
+def info(name: str | None) -> None:
+    """Show everything about a VM: paths, mounts, sizes, network, ssh, vmconfig."""
+    name = name or _resolve_name_from_cwd()
+    sd = state_dir(name)
+    if not sd.exists():
+        die(f"{name} not registered — `hermesctl init` from project repo")
+
+    proj_path = Path((sd / "project").read_text().strip()) if (sd / "project").exists() else None
+    m = Manifest.load(proj_path / "hermes-vm.toml") if proj_path else None
+    pid = find_firecracker_pid(name)
+    running = pid is not None
+
+    # Base
+    base_ver = (BUILD_OUT / "VERSION").read_text().strip() if (BUILD_OUT / "VERSION").exists() else "?"
+    base_rootfs = BUILD_OUT / "rootfs.ext4"
+
+    sz = lambda p: human_size(p.stat().st_size) if p.exists() else "missing"
+
+    # Boot args / vmconfig
+    cfg_path = sd / "vmconfig.json"
+    boot_args = ""
+    ssh_on = False
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text())
+        boot_args = cfg.get("boot-source", {}).get("boot_args", "")
+        ssh_on = "hermes.ssh=1" in boot_args
+
+    # authorized_keys count via debugfs
+    ak_count = 0
+    state_img = sd / "state.ext4"
+    if state_img.exists():
+        try:
+            out = subprocess.run(
+                ["debugfs", "-R", "cat authorized_keys", str(state_img)],
+                capture_output=True, text=True,
+            ).stdout
+            ak_count = sum(1 for line in out.splitlines() if line.strip() and not line.startswith("#"))
+        except FileNotFoundError:
+            pass
+
+    t = Table(show_header=False, box=None, padding=(0, 1))
+    t.add_column(style="dim", justify="right")
+    t.add_column()
+    t.add_row("name", f"[bold]{name}[/]")
+    t.add_row("status", "[bold green]running[/]" if running else "stopped")
+    if running:
+        t.add_row("firecracker pid", str(pid))
+    t.add_row("project repo", str(proj_path) if proj_path else "?")
+    t.add_row("state dir", str(sd))
+    t.add_row("", "")
+    t.add_row("base version", base_ver)
+    t.add_row("base rootfs (ro, shared)", f"{base_rootfs}  [dim]{sz(base_rootfs)}[/]")
+    t.add_row("vmlinux", f"{BUILD_OUT / 'vmlinux'}  [dim]{sz(BUILD_OUT / 'vmlinux')}[/]")
+    t.add_row("", "")
+    if m:
+        t.add_row("vcpus / mem", f"{m.vcpus} / {m.mem_mib} MiB")
+        t.add_row("agent_config_path", f"{m.agent_config_path}  [dim]({proj_path / m.agent_config_path})[/]" if proj_path else m.agent_config_path)
+        t.add_row("env_path", f"{m.env_path}  [dim]({proj_path / m.env_path})[/]" if proj_path else m.env_path)
+    t.add_row("", "")
+    t.add_row("skills.ext4 (ro)", f"{sd / 'skills.ext4'}  [dim]{sz(sd / 'skills.ext4')}[/]")
+    t.add_row("state.ext4 (rw)", f"{sd / 'state.ext4'}  [dim]{sz(sd / 'state.ext4')}[/]")
+    t.add_row("console.log", str(sd / "console.log"))
+    t.add_row("api.sock", f"{sd / 'api.sock'}" + ("  [dim](open)[/]" if (sd / 'api.sock').exists() else "  [dim](closed)[/]"))
+    t.add_row("vsock.sock (CID 3)", f"{sd / 'vsock.sock'}" + ("  [dim](open)[/]" if (sd / 'vsock.sock').exists() else "  [dim](closed)[/]"))
+    t.add_row("", "")
+    t.add_row("TAP iface", tap_name(name))
+    t.add_row("host IP / guest IP", f"{DEFAULT_HOST_IP}/30  ↔  {DEFAULT_GUEST_IP}/30")
+    t.add_row("nft tables", f"inet hermes_{name.replace('-', '_')}, ip hermes_{name.replace('-', '_')}_nat")
+    t.add_row("", "")
+    t.add_row("ssh in this boot", f"[green]yes[/] — hermesctl ssh {name}" if ssh_on else "[dim]no (boot with --ssh)[/]")
+    t.add_row("authorized_keys", f"{ak_count} key(s) in state.ext4")
+    t.add_row("", "")
+    t.add_row("tmux session", TMUX_SESSION)
+    t.add_row("tmux window", name + ("  [dim](open)[/]" if tmux_window_exists(name) else "  [dim](closed)[/]"))
+    if boot_args:
+        t.add_row("", "")
+        t.add_row("kernel cmdline", f"[dim]{boot_args}[/]")
+    console.print(t)
+
+
+def _resolve_name_from_cwd() -> str:
+    manifest = find_repo_manifest()
+    if manifest:
+        return Manifest.load(manifest).name
+    die("VM name required (pass as argument or run from a project repo with hermes-vm.toml)")
+    return ""  # unreachable
+
+
+if __name__ == "__main__":
+    cli()

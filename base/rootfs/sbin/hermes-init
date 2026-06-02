@@ -1,0 +1,137 @@
+#!/bin/bash
+# Hermes guest PID-1.
+# Mounts ro base + per-VM state + per-project skills; sources .env; execs agent.
+# Mode is from kernel cmdline: hermes.mode={shell,prod}.
+# Debug shell (mode=shell) bypasses agent and drops into setsid bash on /dev/console.
+
+set -uo pipefail
+
+log() { echo "[init] $*"; }
+
+log "hermes-init starting (PID $$, uname=$(uname -r))"
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620 2>/dev/null || true   # sshd PTY allocation
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mkdir -p /run && mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+# Parse kernel cmdline
+CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+get_arg() { echo "$CMDLINE" | tr ' ' '\n' | grep "^$1=" | head -1 | cut -d= -f2-; }
+MODE="$(get_arg hermes.mode || true)"; MODE="${MODE:-shell}"
+VM_NAME="$(get_arg hermes.vm || true)"; VM_NAME="${VM_NAME:-unknown}"
+SSH_ON="$(get_arg hermes.ssh || true)"; SSH_ON="${SSH_ON:-0}"
+log "mode=$MODE vm=$VM_NAME ssh=$SSH_ON"
+
+# Loopback
+ip link set lo up 2>/dev/null || true
+
+# eth0 (virtio-net)
+if ip link show eth0 >/dev/null 2>&1; then
+  GUEST_IP="$(get_arg hermes.guest_ip || true)"; GUEST_IP="${GUEST_IP:-172.16.0.2/30}"
+  HOST_IP="$(get_arg hermes.host_ip || true)"; HOST_IP="${HOST_IP:-172.16.0.1}"
+  ip addr add "$GUEST_IP" dev eth0 2>/dev/null || true
+  ip link set eth0 up
+  ip route add default via "$HOST_IP" 2>/dev/null || true
+  printf 'nameserver %s\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' "$HOST_IP" > /etc/resolv.conf
+  log "eth0: $(ip -4 -br addr show eth0 | awk '{print $1,$2,$3}')"
+  log "default: $(ip route show default | head -1)"
+  if ping -c1 -W1 "$HOST_IP" >/dev/null 2>&1; then
+    log "ping host ($HOST_IP): OK"
+  else
+    log "ping host ($HOST_IP): FAIL"
+  fi
+  if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1; then
+    log "ping 1.1.1.1: OK (host masquerade works)"
+  else
+    log "ping 1.1.1.1: FAIL (host masquerade or firewall issue)"
+  fi
+else
+  log "WARN: no eth0"
+fi
+
+# Mount per-project skills (drive vdb, ro) at /opt/hermes-config
+# Mount per-VM state (drive vdc, rw) at /var/lib/hermes/state
+mount_drive() {
+  local dev="$1" mp="$2" opts="$3"
+  if [[ -b "$dev" ]]; then
+    mkdir -p "$mp"
+    if mount -o "$opts" "$dev" "$mp" 2>/dev/null; then
+      log "mounted $dev -> $mp ($opts)"
+    else
+      log "WARN: mount $dev failed"
+    fi
+  else
+    log "(no $dev)"
+  fi
+}
+mount_drive /dev/vdb /opt/hermes-config ro
+mount_drive /dev/vdc /var/lib/hermes/state rw
+
+# Stage secrets to tmpfs if state has an .env
+if [[ -r /var/lib/hermes/state/.env ]]; then
+  install -m 0600 /var/lib/hermes/state/.env /run/hermes/.env
+  log "staged /run/hermes/.env from state"
+else
+  log "(no /var/lib/hermes/state/.env)"
+fi
+
+# Start sshd if opt-in via cmdline (hermes.ssh=1) AND state has authorized_keys
+if [[ "$SSH_ON" = "1" ]]; then
+  AK=/var/lib/hermes/state/authorized_keys
+  if [[ ! -x /usr/sbin/sshd ]]; then
+    log "WARN: hermes.ssh=1 but /usr/sbin/sshd not in base"
+  elif [[ ! -r "$AK" ]]; then
+    log "WARN: hermes.ssh=1 but no $AK in state — sshd not started"
+    log "        synthesize one on host: hermesctl init  (or edit state.ext4)"
+  else
+    chmod 0600 "$AK" 2>/dev/null || true
+    chown root:root "$AK" 2>/dev/null || true
+    mkdir -p /run/sshd
+    /usr/sbin/sshd
+    log "sshd started (root@172.16.0.2:22, $(wc -l < "$AK" | tr -d ' ') authorized key(s))"
+  fi
+fi
+
+# Useful aliases for the debug shell
+cat > /root/.bashrc <<'EOF'
+export PS1='\[\e[1;31m\]guest:\[\e[0m\]\w# '
+alias ll='ls -la --color=auto'
+echo
+echo "  Diagnostics:"
+echo "    ip -br addr; ip route; cat /etc/resolv.conf"
+echo "    mount | grep -v ^proc; df -h /opt/hermes-config /var/lib/hermes/state"
+echo "    cat /etc/hermes-base.manifest 2>/dev/null"
+echo "    test /opt/hermes/bin/hermes && /opt/hermes/bin/hermes --version"
+echo "  Exit:"
+echo "    poweroff -f                              (clean)"
+echo "    echo b > /proc/sysrq-trigger             (immediate)"
+echo
+EOF
+
+case "$MODE" in
+  shell)
+    log "MODE=shell — dropping to setsid bash on /dev/console"
+    exec setsid -c /bin/bash --login <>/dev/console >&0 2>&1
+    ;;
+  prod)
+    if [[ -x /opt/hermes/bin/hermes ]]; then
+      log "MODE=prod — exec'ing hermes-agent"
+      set -a; [[ -r /run/hermes/.env ]] && . /run/hermes/.env; set +a
+      export HERMES_HOME=/opt/hermes-config
+      export HERMES_STATE_DIR=/var/lib/hermes/state
+      cd /var/lib/hermes/state
+      exec setsid -c /opt/hermes/bin/hermes <>/dev/console >&0 2>&1
+    else
+      log "MODE=prod but /opt/hermes/bin/hermes missing — falling back to shell"
+      exec setsid -c /bin/bash --login <>/dev/console >&0 2>&1
+    fi
+    ;;
+  *)
+    log "unknown mode '$MODE' — shell"
+    exec setsid -c /bin/bash --login <>/dev/console >&0 2>&1
+    ;;
+esac

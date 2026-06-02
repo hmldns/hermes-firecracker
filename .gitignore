@@ -1,0 +1,7 @@
+build/output/
+*.ext4
+*.tar
+*.tar.zst
+__pycache__/
+*.pyc
+.venv/
